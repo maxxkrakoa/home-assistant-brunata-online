@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import html
 import logging
 import os
 import re
@@ -17,11 +18,9 @@ import aiohttp
 
 from .const import (
     API_URL,
-    AUTHN_URL,
     CLIENT_ID,
     CONSUMPTION_URL,
     HEADERS,
-    OAUTH2_PROFILE,
     OAUTH2_URL,
     REDIRECT,
     Consumption,
@@ -98,7 +97,7 @@ class BrunataOnlineApiClient:
         try:
             tokens = await self.api_wrapper(
                 method="POST",
-                url=f"{OAUTH2_URL}/token",
+                url=f"{OAUTH2_URL}/oauth/token",
                 data={
                     "grant_type": "refresh_token",
                     "refresh_token": self._tokens.get("refresh_token"),
@@ -123,74 +122,42 @@ class BrunataOnlineApiClient:
         
         jar = aiohttp.CookieJar(unsafe=True, quote_cookie=False)
         async with aiohttp.ClientSession(cookie_jar=jar, headers=HEADERS) as auth_session:
-            # Initial authorization call
+            # Initial authorization call (redirects to Keycloak login form)
             async with auth_session.request(
                 method="GET",
-                url=f"{API_URL.replace('webservice', 'auth-webservice')}/authorize",
+                url=f"{OAUTH2_URL}/authorize",
                 params={
                     "client_id": CLIENT_ID,
                     "redirect_uri": REDIRECT,
-                    "scope": f"{CLIENT_ID} offline_access",
+                    "scope": "openid profile email",
                     "response_type": "code",
                     "code_challenge": code_challenge,
                     "code_challenge_method": "S256",
                 },
             ) as req_code:
                 _LOGGER.debug("Initial authorization response status: %s", req_code.status)
-                # Get CSRF Token & Transaction ID
-                try:
-                    csrf_token = str(req_code.cookies.get("x-ms-cpim-csrf").value)
-                    _LOGGER.debug("Retrieved CSRF Token: %s", csrf_token)
-                except (KeyError, AttributeError) as exception:
-                    _LOGGER.error("Error while retrieving CSRF Token: %s", exception)
-                    return {}
-                
                 req_code_text = await req_code.text()
-                match = re.search(r"var SETTINGS = (\{[^;]*\});", req_code_text)
-                if match:  # Use a little magic to avoid proper JSON parsing ✨
-                    transaction_id = [
-                        i for i in match.group(1).split('","') if i.startswith("transId")
-                    ][0][10:]
-                    _LOGGER.debug("Transaction ID: %s", transaction_id)
-                else:
-                    _LOGGER.error("Failed to get Transaction ID. Content excerpt: %s", req_code_text[:500])
+                match = re.search(
+                    r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"',
+                    req_code_text,
+                )
+                if not match:
+                    _LOGGER.error(
+                        "Failed to find Keycloak login form. Content excerpt: %s",
+                        req_code_text[:500],
+                    )
                     return {}
-                
-                req_code_url = str(req_code.url)
+                action_url = html.unescape(match.group(1))
 
-            # Post credentials to B2C Endpoint
-            _LOGGER.debug("Attempting SelfAsserted POST for user: %s", self._username)
+            # Post credentials to Keycloak login action
+            _LOGGER.debug("Attempting Keycloak login for user: %s", self._username)
             async with auth_session.request(
                 method="POST",
-                url=f"{AUTHN_URL}/SelfAsserted",
-                params={
-                    "tx": transaction_id,
-                    "p": OAUTH2_PROFILE,
-                },
+                url=action_url,
                 data={
-                    "request_type": "RESPONSE",
-                    "logonIdentifier": self._username,
+                    "username": self._username,
                     "password": self._password,
-                },
-                headers={
-                    "Referer": req_code_url,
-                    "X-Csrf-Token": csrf_token,
-                    "X-Requested-With": "XMLHttpRequest",
-                },
-                allow_redirects=False,
-            ) as req_auth:
-                # Get authentication code
-                req_auth_text = await req_auth.text()
-                _LOGGER.debug("SelfAsserted response status: %s, body: %s", req_auth.status, req_auth_text)
-
-            async with auth_session.request(
-                method="GET",
-                url=f"{AUTHN_URL}/api/CombinedSigninAndSignup/confirmed",
-                params={
-                    "rememberMe": str(False),
-                    "csrf_token": csrf_token,
-                    "tx": transaction_id,
-                    "p": OAUTH2_PROFILE,
+                    "credentialId": "",
                 },
                 allow_redirects=False,
             ) as req_confirm:
@@ -209,12 +176,12 @@ class BrunataOnlineApiClient:
                             Please ensure your credentials are correct"
                     )
                     return {}
-            
+
             # Get OAuth 2.0 token object
             _LOGGER.debug("Exchanging auth code for tokens")
             async with auth_session.request(
                 method="POST",
-                url=f"{OAUTH2_URL}/token",
+                url=f"{OAUTH2_URL}/oauth/token",
                 data={
                     "grant_type": "authorization_code",
                     "client_id": CLIENT_ID,
@@ -246,14 +213,13 @@ class BrunataOnlineApiClient:
                     "Authorization": f"{tokens.get('token_type')} {tokens.get('access_token')}",
                 }
             )
+            now_ts = int(datetime.now().timestamp())
+            if not tokens.get("expires_on") and tokens.get("expires_in"):
+                tokens["expires_on"] = now_ts + int(tokens["expires_in"])
             # Calculate refresh expiry
-            if tokens.get("refresh_token") != self._tokens.get("refresh_token"):
-                tokens.update(
-                    {
-                        "refresh_token_expires_on": int(datetime.now().timestamp())
-                        + tokens.get("refresh_token_expires_in")
-                    }
-                )
+            refresh_ttl = tokens.get("refresh_expires_in") or tokens.get("refresh_token_expires_in")
+            if tokens.get("refresh_token") != self._tokens.get("refresh_token") and refresh_ttl:
+                tokens["refresh_token_expires_on"] = now_ts + int(refresh_ttl)
             self._tokens.update(tokens)
         else:
             self._tokens = {}

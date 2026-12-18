@@ -4,13 +4,11 @@ from enum import Enum
 
 # API Constants
 BASE_URL = "https://online.brunata.com"
-OAUTH2_PROFILE = "B2C_1_signin_username"
-AUTHN_URL = f"https://brunatab2cprod.b2clogin.com/brunatab2cprod.onmicrosoft.com/{OAUTH2_PROFILE}"
-API_URL = f"{BASE_URL}/online-webservice/v1/rest"
+API_URL = f"{BASE_URL}/online-webservice/v2/rest"
 
-OAUTH2_URL = f"{AUTHN_URL}/oauth2/v2.0"
-CLIENT_ID = "e1d10965-78dc-4051-a1e5-251483e74d03"
-REDIRECT = f"{BASE_URL}/auth-response"
+OAUTH2_URL = f"{BASE_URL}/online-auth-webservice/v1/rest"
+CLIENT_ID = "82770188-c92e-4d16-927d-a15c472eda55"
+REDIRECT = f"{BASE_URL}/auth-redirect"
 
 CONSUMPTION_URL = f"{BASE_URL}/consumption-overview"
 
