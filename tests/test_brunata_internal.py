@@ -60,19 +60,13 @@ async def test_auth_flow_is_async():
     
     # Mock response properties
     mock_response.status = 200
-    mock_response.text.return_value = 'var SETTINGS = {"dummy":"val","transId":"1234567890"};'
+    mock_response.text.return_value = '<form id="kc-form-login" action="https://online.brunata.com/iam/realms/online-prod/login-actions/authenticate?session_code=123" method="post">'
     mock_response.json.return_value = {"access_token": "fake"}
     mock_response.url = "http://localhost/initial"
     
-    # Mock cookies
-    mock_csrf = MagicMock()
-    mock_csrf.value = "csrf"
-    mock_response.cookies = MagicMock()
-    mock_response.cookies.get.return_value = mock_csrf
-    
     # Mock headers
     mock_response.headers = MagicMock()
-    mock_response.headers.get.return_value = "https://online.brunata.com/auth-response?code=123"
+    mock_response.headers.get.return_value = "https://online.brunata.com/auth-redirect?code=123"
     
     mock_auth_session.request.return_value = mock_request_ctx
     

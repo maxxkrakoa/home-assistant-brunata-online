@@ -12,3 +12,7 @@ venv/
 .storage/
 home-assistant.log
 home-assistant.db
+
+# Local secrets
+.env
+.env.*
