@@ -336,6 +336,8 @@ class BrunataOnlineApiClient:
         interval: Interval = Interval.DAY,
         days: int = 30,
         referer_suffix: str = "",
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> dict | None:
         """Fetch raw consumption payload for a single allocation unit."""
         if not await self._get_tokens():
@@ -347,8 +349,8 @@ class BrunataOnlineApiClient:
             method="GET",
             url=f"{API_URL}/consumer/consumption",
             params={
-                "startdate": start_of_interval(interval, days=days),
-                "enddate": end_of_interval(interval),
+                "startdate": start_date or start_of_interval(interval, days=days),
+                "enddate": end_date or end_of_interval(interval),
                 "interval": interval.value,
                 "allocationunit": allocation_unit,
             },

@@ -102,7 +102,9 @@ async def test_async_get_data_cumulative_and_daily(api_module):
         },
     ]
 
-    async def fake_consumption(allocation_unit, interval, days, referer_suffix):
+    async def fake_consumption(
+        allocation_unit, interval, days, referer_suffix, start_date=None, end_date=None
+    ):
         if allocation_unit == "M":
             return {
                 "consumptionLines": [

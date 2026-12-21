@@ -1,6 +1,7 @@
 """High-level Brunata Online API client for Home Assistant."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any
 
@@ -10,6 +11,7 @@ from .brunata import api as brunata_api
 from .const import BACKFILL_DAYS_REFRESH
 
 _LOGGER = logging.getLogger(__name__)
+MAX_DAILY_WINDOW_DAYS = 28
 
 
 def classify_meter(meter: dict[str, Any]) -> str | None:
@@ -93,38 +95,65 @@ class BrunataOnlineApiClient:
             if allocation_unit:
                 units_to_fetch.add((allocation_unit, kind))
 
-        # Fetch daily consumption series per active allocation unit for statistics import
-        for allocation_unit, kind in sorted(units_to_fetch):
-            payload = await self._brunata_client.fetch_consumption_for_unit(
-                allocation_unit=allocation_unit,
-                interval=brunata_api.Interval.DAY,
-                days=consumption_days,
-                referer_suffix=kind,
+        # Brunata's v2 REST API caps daily consumption responses to ~31 days from startdate.
+        # Fetch in <=28-day chunks so longer backfills cover all the way to today.
+        now_utc = datetime.now(timezone.utc)
+        windows: list[tuple[str, str]] = []
+        end_cursor = now_utc.replace(hour=23, minute=59, second=59, microsecond=0)
+        remaining = max(consumption_days, 1)
+        while remaining > 0:
+            span = min(remaining, MAX_DAILY_WINDOW_DAYS)
+            start_cursor = (end_cursor - timedelta(days=span)).replace(
+                hour=0, minute=0, second=0, microsecond=0
             )
-            if not payload:
-                continue
-            for line in payload.get("consumptionLines", []):
-                line_meter = line.get("meter") or {}
-                line_meter_id = str(line_meter.get("meterId") or "")
-                if line_meter_id not in meters:
+            windows.append(
+                (
+                    start_cursor.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                    end_cursor.strftime("%Y-%m-%dT%H:%M:%S.999Z"),
+                )
+            )
+            end_cursor = (start_cursor - timedelta(days=1)).replace(
+                hour=23, minute=59, second=59, microsecond=0
+            )
+            remaining -= span
+        windows.reverse()
+
+        daily_by_meter: dict[str, dict[str, dict[str, Any]]] = {
+            mid: {} for mid in meters
+        }
+        for allocation_unit, kind in sorted(units_to_fetch):
+            for start_iso, end_iso in windows:
+                payload = await self._brunata_client.fetch_consumption_for_unit(
+                    allocation_unit=allocation_unit,
+                    interval=brunata_api.Interval.DAY,
+                    days=consumption_days,
+                    referer_suffix=kind,
+                    start_date=start_iso,
+                    end_date=end_iso,
+                )
+                if not payload:
                     continue
+                for line in payload.get("consumptionLines", []):
+                    line_meter = line.get("meter") or {}
+                    line_meter_id = str(line_meter.get("meterId") or "")
+                    if line_meter_id not in daily_by_meter:
+                        continue
+                    for entry in line.get("consumptionValues", []):
+                        if entry.get("consumption") is None or not entry.get("fromDate"):
+                            continue
+                        daily_by_meter[line_meter_id][entry["fromDate"]] = {
+                            "from_date": entry["fromDate"],
+                            "to_date": entry.get("toDate"),
+                            "consumption": float(entry["consumption"]),
+                        }
 
-                daily_values = [
-                    {
-                        "from_date": entry["fromDate"],
-                        "to_date": entry.get("toDate"),
-                        "consumption": float(entry["consumption"]),
-                    }
-                    for entry in line.get("consumptionValues", [])
-                    if entry.get("consumption") is not None and entry.get("fromDate")
-                ]
-                daily_values.sort(key=lambda item: item["from_date"])
-                meters[line_meter_id]["daily_values"] = daily_values
-
-                if daily_values:
-                    latest = daily_values[-1]
-                    meters[line_meter_id]["last_daily_consumption"] = latest["consumption"]
-                    meters[line_meter_id]["last_daily_date"] = latest["from_date"][:10]
+        for meter_id, entries_map in daily_by_meter.items():
+            daily_values = sorted(entries_map.values(), key=lambda item: item["from_date"])
+            meters[meter_id]["daily_values"] = daily_values
+            if daily_values:
+                latest = daily_values[-1]
+                meters[meter_id]["last_daily_consumption"] = latest["consumption"]
+                meters[meter_id]["last_daily_date"] = latest["from_date"][:10]
 
         _LOGGER.debug(
             "Fetched %d Brunata meter(s): %s",
