@@ -1,128 +1,144 @@
-"""Test the sensor."""
-import sys
-import pytest
-from unittest.mock import MagicMock, AsyncMock, patch
-from types import SimpleNamespace
+"""Tests for Brunata Online sensors and coordinator helpers."""
+from datetime import datetime, timezone
 import os
-import datetime
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
-# Define simple mocks
-class MockConst:
-    DOMAIN = "brunata_online"
-    CONF_USERNAME = "username"
-    CONF_PASSWORD = "password"
-    UnitOfEnergy = SimpleNamespace(KILO_WATT_HOUR="kWh")
-    UnitOfVolume = SimpleNamespace(LITERS="L")
-    class Platform:
-        SENSOR = "sensor"
+import pytest
+
 
 class MockEntity:
+    @classmethod
+    def __class_getitem__(cls, item):
+        return cls
+
     def __init__(self, *args, **kwargs):
-        self._attr_extra_state_attributes = {}
-    async def async_added_to_hass(self):
         pass
-    @property
-    def extra_state_attributes(self):
-        return self._attr_extra_state_attributes
+
 
 class MockCoordinatorEntity(MockEntity):
     def __init__(self, coordinator):
         super().__init__()
         self.coordinator = coordinator
 
+
 class MockSensorEntity(MockEntity):
     pass
 
+
 class MockCoordinator:
-    def __init__(self, hass, logger, name, update_interval=None):
+    @classmethod
+    def __class_getitem__(cls, item):
+        return cls
+
+    def __init__(self, hass=None, logger=None, name=None, update_interval=None):
         self.data = {}
-        self.async_add_listener = MagicMock()
-        self.last_update_success = True
+        self.update_interval = update_interval
 
-# Internal mocks
-mock_brunata_client_instance = MagicMock()
-mock_brunata_client_instance._get_tokens = AsyncMock(return_value=True)
-mock_session_instance = MagicMock()
 
-@pytest.fixture(name="mock_modules", autouse=True)
-def mock_modules_fixture():
-    # Create module mocks
-    mock_hass_module = SimpleNamespace()
-    mock_core_module = SimpleNamespace()
-    mock_core_module.HomeAssistant = MagicMock
-    mock_core_module.callback = lambda f: f
-    
-    mock_helpers_module = SimpleNamespace()
-    mock_helpers_module.aiohttp_client = SimpleNamespace()
-    mock_helpers_module.aiohttp_client.async_get_clientsession = MagicMock(return_value=mock_session_instance)
+@pytest.fixture(name="sensor_module", autouse=True)
+def sensor_module_fixture():
+    mock_ha_const = SimpleNamespace(
+        Platform=SimpleNamespace(SENSOR="sensor", BUTTON="button"),
+        UnitOfEnergy=SimpleNamespace(KILO_WATT_HOUR="kWh"),
+        UnitOfVolume=SimpleNamespace(CUBIC_METERS="m³", LITERS="L"),
+        EntityCategory=SimpleNamespace(DIAGNOSTIC="diagnostic"),
+    )
+    mock_sensor = SimpleNamespace(
+        SensorEntity=MockSensorEntity,
+        SensorDeviceClass=SimpleNamespace(ENERGY="energy", WATER="water", TIMESTAMP="timestamp"),
+        SensorStateClass=SimpleNamespace(TOTAL_INCREASING="total_increasing"),
+    )
+    mock_dt = SimpleNamespace(
+        parse_datetime=lambda s: datetime.fromisoformat(s) if s else None,
+        now=lambda: datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc),
+        as_local=lambda d: d,
+        as_utc=lambda d: d.astimezone(timezone.utc),
+    )
+    mock_coord_mod = SimpleNamespace(
+        BrunataOnlineDataUpdateCoordinator=MockCoordinator,
+        statistic_id_for_meter=lambda m: f"brunata_online:{m['kind']}_{m['meter_id']}",
+    )
+    mock_device_reg = SimpleNamespace(DeviceInfo=lambda **kw: kw)
+    mock_const = SimpleNamespace(
+        DOMAIN="brunata_online",
+        CONF_USERNAME="username",
+        CONF_PASSWORD="password",
+        BACKFILL_DAYS_REFRESH=14,
+        BACKFILL_DAYS_INITIAL=90,
+    )
 
-    # No restore_state needed anymore
-    mock_helpers_module.restore_state = SimpleNamespace() 
-    
-    mock_helpers_module.entity = SimpleNamespace()
-    mock_helpers_module.entity.Entity = MockEntity
-    mock_helpers_module.entity_platform = SimpleNamespace()
-    mock_helpers_module.entity_platform.AddEntitiesCallback = MagicMock()
-    
-    mock_update_coordinator_module = SimpleNamespace()
-    mock_update_coordinator_module.DataUpdateCoordinator = MockCoordinator
-    mock_update_coordinator_module.CoordinatorEntity = MockCoordinatorEntity
-    mock_update_coordinator_module.UpdateFailed = Exception
-
-    mock_sensor_module = SimpleNamespace()
-    mock_sensor_module.SensorEntity = MockSensorEntity
-    mock_sensor_module.SensorDeviceClass = SimpleNamespace()
-    mock_sensor_module.SensorDeviceClass.ENERGY = "energy"
-    mock_sensor_module.SensorStateClass = SimpleNamespace()
-    mock_sensor_module.SensorStateClass.TOTAL_INCREASING = "total_increasing"
-    
-    mock_ha_const_module = MockConst()
-    mock_local_const_module = MockConst()
-    
-    # External libs
-    mock_aiohttp_module = SimpleNamespace()
-    mock_aiohttp_module.ClientSession = MagicMock(return_value=mock_session_instance)
-    
-    mock_brunata_api_module = SimpleNamespace()
-    mock_brunata_api_module.BrunataOnlineApiClient = MagicMock(return_value=mock_brunata_client_instance)
-
-    # Patch sys.modules
-    with patch.dict(sys.modules, {
-        "homeassistant": mock_hass_module,
-        "homeassistant.core": mock_core_module,
-        "homeassistant.const": mock_ha_const_module,
-        "homeassistant.helpers": mock_helpers_module,
-        "homeassistant.helpers.restore_state": mock_helpers_module.restore_state,
-        "homeassistant.helpers.entity": mock_helpers_module.entity,
-        "homeassistant.helpers.entity_platform": mock_helpers_module.entity_platform,
-        "homeassistant.helpers.update_coordinator": mock_update_coordinator_module,
-        "homeassistant.helpers.aiohttp_client": mock_helpers_module.aiohttp_client,
-        "homeassistant.components.sensor": mock_sensor_module,
-        "custom_components.brunata_online.const": mock_local_const_module,
-        "aiohttp": mock_aiohttp_module,
-        "custom_components.brunata_online.brunata.api": mock_brunata_api_module,
-        "libs.brunata.api": mock_brunata_api_module,
-    }):
-        # Ensure fresh import
+    with patch.dict(
+        sys.modules,
+        {
+            "homeassistant.const": mock_ha_const,
+            "homeassistant.components.sensor": mock_sensor,
+            "homeassistant.helpers.device_registry": mock_device_reg,
+            "homeassistant.helpers.entity_platform": SimpleNamespace(AddEntitiesCallback=MagicMock),
+            "homeassistant.helpers.update_coordinator": SimpleNamespace(
+                CoordinatorEntity=MockCoordinatorEntity,
+                DataUpdateCoordinator=MockCoordinator,
+                UpdateFailed=Exception,
+            ),
+            "homeassistant.util": SimpleNamespace(dt=mock_dt),
+            "custom_components.brunata_online.const": mock_const,
+            "custom_components.brunata_online.coordinator": mock_coord_mod,
+        },
+    ):
         if "custom_components.brunata_online.sensor" in sys.modules:
             del sys.modules["custom_components.brunata_online.sensor"]
-            
-        sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        import custom_components.brunata_online.sensor as sensor_module
-        
-        yield sensor_module
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import custom_components.brunata_online.sensor as mod
 
-@pytest.fixture(name="coordinator")
-def mock_coordinator():
-    coord = MockCoordinator(None, None, "test")
-    # timestamp still in data but unused by sensor
-    coord.data = {"electricity_usage": 10.0, "timestamp": datetime.datetime.now().isoformat()}
-    return coord
+        yield mod
 
-@pytest.mark.anyio
-async def test_sensor_params(mock_modules, coordinator):
-    sensor_module = mock_modules
-    sensor = sensor_module.BrunataOnlineSensor(
-        coordinator, "electricity_usage", "Electricity", "energy", "kWh"
-    )
-    assert sensor.native_value == 10.0
+
+def test_electricity_and_water_cumulative_sensors(sensor_module):
+    coord = MockCoordinator()
+    elec_meter = {
+        "meter_id": "12709720",
+        "meter_no": "04B6488910611449",
+        "kind": "electricity",
+        "placement": "Teknikrum",
+        "allocation_unit": "M",
+        "transmitting": True,
+        "reading_value": 7512.0,
+        "reading_date": "2026-12-21T02:42:55+01:00",
+        "last_daily_consumption": 9.0,
+        "last_daily_date": "2026-12-21",
+    }
+    water_meter = {
+        "meter_id": "12709726",
+        "meter_no": "04B6481955798427",
+        "kind": "water",
+        "placement": "Teknikrum",
+        "allocation_unit": "K",
+        "transmitting": True,
+        "reading_value": 136.205,
+        "reading_date": "2026-12-21T01:00:00+01:00",
+        "last_daily_consumption": 0.098,
+        "last_daily_date": "2026-12-20",
+    }
+    coord.data = {"meters": {"12709720": elec_meter, "12709726": water_meter}}
+
+    elec_sensor = sensor_module.BrunataMeterSensor(coord, "12709720", elec_meter)
+    assert elec_sensor._attr_device_class == "energy"
+    assert elec_sensor._attr_native_unit_of_measurement == "kWh"
+    assert elec_sensor._attr_state_class == "total_increasing"
+    assert elec_sensor._attr_unique_id == "brunata_online_12709720_meter"
+    assert elec_sensor.native_value == 7512.0
+    assert elec_sensor.extra_state_attributes["statistic_id"] == "brunata_online:electricity_12709720"
+    assert elec_sensor.extra_state_attributes["last_daily_consumption"] == 9.0
+
+    water_sensor = sensor_module.BrunataMeterSensor(coord, "12709726", water_meter)
+    assert water_sensor._attr_device_class == "water"
+    assert water_sensor._attr_native_unit_of_measurement == "m³"
+    assert water_sensor._attr_state_class == "total_increasing"
+    assert water_sensor._attr_unique_id == "brunata_online_12709726_meter"
+    assert water_sensor.native_value == 136.205
+    assert water_sensor.extra_state_attributes["statistic_id"] == "brunata_online:water_12709726"
+
+    last_reading_sensor = sensor_module.BrunataLastReadingSensor(coord, "12709726", water_meter)
+    assert last_reading_sensor._attr_device_class == "timestamp"
+    assert last_reading_sensor.native_value == datetime.fromisoformat("2026-12-21T01:00:00+01:00")

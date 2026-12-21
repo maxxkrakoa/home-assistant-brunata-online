@@ -14,8 +14,10 @@ CONSUMPTION_URL = f"{BASE_URL}/consumption-overview"
 
 # Default headers
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-        (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0"
+    ),
     "Sec-Ch-Ua": '"Not/A)Brand";v="8", "Chromium";v="126", "Microsoft Edge";v="126"',
     "Sec-Ch-Ua-Mobile": "?0",
     "Sec-Ch-Ua-Platform": '"Windows"',
@@ -37,5 +39,8 @@ class Consumption(Enum):
 class Interval(Enum):
     """Enum for the different types of intervals."""
 
+    HOUR = "H"
     DAY = "D"
+    WEEK = "W"
     MONTH = "M"
+    YEAR = "Y"
