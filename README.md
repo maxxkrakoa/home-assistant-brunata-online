@@ -1,25 +1,23 @@
 # Home Assistant Brunata Online
 
-This is a Home Assistant integration that connects to the Brunata API to fetch your household's utility consumption data.
+Home Assistant custom integration for Brunata Online (`online.brunata.com` v2 REST API + Keycloak PKCE auth).
 
 ## Features
-- Electricity usage sensor (fetches daily values)
-- Water usage sensor (fetches daily values)
-- Integrates securely with your Brunata online account
+- **True cumulative meter sensors** from `/consumer/meters` (`TOTAL_INCREASING`, `kWh` for electricity, `m³` for water) — dynamically discovered per physical meter with `DeviceInfo` and rich metadata attributes.
+- **Exact-day Energy Dashboard attribution** via idempotent external statistics import (`async_add_external_statistics`), backfilling the last 90 days on initial setup.
+- **Adaptive cloud polling**: polls every 30 min during the daily publish window (`00:30–05:00` local time) until all transmitting meters have today's reading, then backs off to every 6 hours.
+- **Diagnostic entities**: `Last reading` timestamp sensor per meter and a `Refresh data` button entity.
+- **Native HA hygiene**: reuses HA's shared `aiohttp.ClientSession` without mutating its headers, raises `ConfigEntryAuthFailed` on invalid credentials, and declares `iot_class: cloud_polling`.
 
-## Installation
-1. Install via HACS (Custom Repository)
-2. Restart Home Assistant
-3. Add integration via UI
+## Energy Dashboard Note
+Because Brunata meters only transmit once per day (typically `01:00–03:00`), you can point the Energy Dashboard directly at either:
+- The **exact-day external statistics** (`brunata_online:electricity_<meterId>`, `brunata_online:water_<meterId>`) — recommended for accurate day-by-day attribution and historical backfill.
+- Or the cumulative meter entities (`sensor.brunata_electricity_meter`, `sensor.brunata_water_meter`).
 
 ## Manual Update Trigger
-If you need to force an immediate fetch of new data outside of the regular 30-minute interval, you can use the built-in Home Assistant action.
-1. Go to **Developer Tools** > **Actions**
-2. Search for the `Home Assistant Brunata Online: Update data` action (`brunata_online.update_data`)
-3. Click **Perform action**
+Use the **Refresh data** button on the Brunata device, standard `homeassistant.update_entity`, or the `brunata_online.update_data` action.
 
 ## Debugging
-To see the raw output of the API server calls and any errors encountered during data retrieval, you can enable debug logging for the integration in your Home Assistant `configuration.yaml` file:
 ```yaml
 logger:
   default: info

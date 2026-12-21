@@ -1,87 +1,137 @@
-"""Sample API Client."""
+"""High-level Brunata Online API client for Home Assistant."""
+from __future__ import annotations
+
 import logging
-import asyncio
-import random
+from typing import Any
+
 import aiohttp
+
 from .brunata import api as brunata_api
+from .const import BACKFILL_DAYS_REFRESH
 
 _LOGGER = logging.getLogger(__name__)
 
+
+def classify_meter(meter: dict[str, Any]) -> str | None:
+    """Classify a Brunata meter dict into 'electricity', 'water', or 'heating'."""
+    unit = str(meter.get("unit") or "")
+    super_unit = meter.get("superAllocationUnit")
+
+    if unit == "8" or super_unit == 2:
+        return "water"
+    if unit == "7" or super_unit in (3, 6):
+        return "electricity"
+    if super_unit == 1:
+        return "heating"
+    return None
+
+
 class BrunataOnlineApiClient:
-    """Sample API Client."""
+    """High-level API client wrapping brunata.api.BrunataOnlineApiClient."""
 
     def __init__(
         self, username: str, password: str, session: aiohttp.ClientSession
     ) -> None:
-        """Sample API Client."""
         self._username = username
         self._password = password
-        #self._session = session
-        self._session = aiohttp.ClientSession()
-
-        # initialize Brunata API client
-        self._brunata_client = brunata_api.BrunataOnlineApiClient(self._username, self._password, self._session)
-
-    async def _async_validate_credentials(self) -> bool:
-        """Validate credentials."""
-        _LOGGER.debug("Validating credentials for user: %s", self._username)
-        # check if tokens are valid - ie. username/password is valid
-        tokens_valid = await self._brunata_client._get_tokens()
-        _LOGGER.debug("Credential validation result: %s", tokens_valid)
-
-        return tokens_valid
-
-    # Helper to find latest value in Meter category
-    def _get_latest_value(self, json_data: dict, category_name: str) -> float | None:
-        category_data = json_data.get(category_name, {})
-        meters = category_data.get("Meters", {}).get("Day", {})
-        
-        for meter_id, meter_info in meters.items():
-            values = meter_info.get("Values", {})
-            _LOGGER.debug("Inspecting %s meter %s values: %s", category_name, meter_id, values)
-            
-            if values:
-                # keys are dates, sort them
-                sorted_dates = sorted(values.keys())
-                # pick the day before the current one (second to last) if available
-                target_date = sorted_dates[-2] if len(sorted_dates) > 1 else sorted_dates[-1]
-                
-                _LOGGER.debug(
-                    "Found target date %s for %s with value: %s", 
-                    target_date, 
-                    category_name, 
-                    values[target_date]
-                )
-                return float(values[target_date])
-            
-        _LOGGER.debug("No values found for category: %s", category_name)
-        return None
+        self._session = session
+        self._brunata_client = brunata_api.BrunataOnlineApiClient(
+            self._username, self._password, self._session
+        )
 
     async def async_authenticate(self) -> bool:
-        """Authenticate with the API."""
-        return await self._async_validate_credentials()
+        """Validate credentials against Brunata Online."""
+        _LOGGER.debug("Validating credentials for user: %s", self._username)
+        valid = await self._brunata_client._get_tokens()
+        _LOGGER.debug("Credential validation result: %s", valid)
+        return valid
 
-    async def async_get_data(self) -> dict:
-        """Get data from the API."""
-        # try to fetch all available data at the DAY granularity
-        await self._brunata_client.fetch_meters()
-        await self._brunata_client.fetch_consumption(brunata_api.Consumption.WATER, brunata_api.Interval.DAY)
-        await self._brunata_client.fetch_consumption(brunata_api.Consumption.ELECTRICITY, brunata_api.Interval.DAY)
-        await self._brunata_client.fetch_consumption(brunata_api.Consumption.HEATING, brunata_api.Interval.DAY)
-        await self._brunata_client.fetch_consumption(brunata_api.Consumption.OTHER, brunata_api.Interval.DAY)
+    async def async_get_data(
+        self, consumption_days: int = BACKFILL_DAYS_REFRESH
+    ) -> dict[str, Any]:
+        """Fetch cumulative meter readings and daily consumption history."""
+        raw_meters = await self._brunata_client.fetch_meter_readings()
 
-        # now that the data has been loaded, we extract the data we need
-        json_data = self._brunata_client.get_consumption()
+        meters: dict[str, dict[str, Any]] = {}
+        units_to_fetch: set[tuple[str, str]] = set()
 
-        # Current mapping: Water -> water_usage, Other -> electricity_usage 
-        # (works for my setup, will have to be changed to be more generic)        
-        data = {}
-        data["water_usage"] = self._get_latest_value(json_data, "Water")
-        data["electricity_usage"] = self._get_latest_value(json_data, "Other")
-        
+        for item in raw_meters:
+            meter = item.get("meter") or {}
+            reading = item.get("reading") or {}
+            reading_value = reading.get("value")
+            if reading_value is None:
+                continue
+
+            kind = classify_meter(meter)
+            if kind is None:
+                _LOGGER.debug(
+                    "Skipping unrecognized meter %s (unit=%s, superAllocationUnit=%s)",
+                    meter.get("meterId"),
+                    meter.get("unit"),
+                    meter.get("superAllocationUnit"),
+                )
+                continue
+
+            meter_id = str(meter.get("meterId"))
+            allocation_unit = meter.get("allocationUnit")
+            meters[meter_id] = {
+                "meter_id": meter_id,
+                "meter_no": str(meter.get("meterNo") or meter_id),
+                "kind": kind,
+                "placement": meter.get("placement") or "Unknown",
+                "allocation_unit": allocation_unit,
+                "super_allocation_unit": meter.get("superAllocationUnit"),
+                "unit_code": str(meter.get("unit") or ""),
+                "decimals": meter.get("decimals"),
+                "transmitting": bool(meter.get("transmitting", True)),
+                "reading_value": float(reading_value),
+                "reading_date": reading.get("readingDate"),
+                "last_daily_consumption": None,
+                "last_daily_date": None,
+                "daily_values": [],
+            }
+            if allocation_unit:
+                units_to_fetch.add((allocation_unit, kind))
+
+        # Fetch daily consumption series per active allocation unit for statistics import
+        for allocation_unit, kind in sorted(units_to_fetch):
+            payload = await self._brunata_client.fetch_consumption_for_unit(
+                allocation_unit=allocation_unit,
+                interval=brunata_api.Interval.DAY,
+                days=consumption_days,
+                referer_suffix=kind,
+            )
+            if not payload:
+                continue
+            for line in payload.get("consumptionLines", []):
+                line_meter = line.get("meter") or {}
+                line_meter_id = str(line_meter.get("meterId") or "")
+                if line_meter_id not in meters:
+                    continue
+
+                daily_values = [
+                    {
+                        "from_date": entry["fromDate"],
+                        "to_date": entry.get("toDate"),
+                        "consumption": float(entry["consumption"]),
+                    }
+                    for entry in line.get("consumptionValues", [])
+                    if entry.get("consumption") is not None and entry.get("fromDate")
+                ]
+                daily_values.sort(key=lambda item: item["from_date"])
+                meters[line_meter_id]["daily_values"] = daily_values
+
+                if daily_values:
+                    latest = daily_values[-1]
+                    meters[line_meter_id]["last_daily_consumption"] = latest["consumption"]
+                    meters[line_meter_id]["last_daily_date"] = latest["from_date"][:10]
+
         _LOGGER.debug(
-            "Extracted Sensor Values -> Water: %s, Electricity (Other): %s", 
-            data["water_usage"], 
-            data["electricity_usage"]
+            "Fetched %d Brunata meter(s): %s",
+            len(meters),
+            {
+                mid: (m["kind"], m["reading_value"], m["reading_date"], len(m["daily_values"]))
+                for mid, m in meters.items()
+            },
         )
-        return data
+        return {"meters": meters}

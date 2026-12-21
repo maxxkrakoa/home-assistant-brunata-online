@@ -1,20 +1,19 @@
-"""Brunata Online API Client"""
+"""Brunata Online API Client."""
 
+import asyncio
 import base64
+import copy
+from datetime import datetime, timedelta, timezone
 import hashlib
 import html
 import logging
 import os
 import re
-import urllib.parse
-from datetime import datetime, timedelta
-import copy
-
-import asyncio
 from socket import gaierror
-from aiohttp import ClientResponse, ClientError
-import aiohttp
+import urllib.parse
 
+import aiohttp
+from aiohttp import ClientError, ClientResponse
 
 from .const import (
     API_URL,
@@ -27,75 +26,114 @@ from .const import (
     Interval,
 )
 
-# logging.basicConfig(level=logging.DEBUG)
 _LOGGER: logging.Logger = logging.getLogger(__package__)
-TIMEOUT = 10
+TIMEOUT = 15
 
 
-def start_of_interval(interval: Interval, offset: timedelta | None) -> str:
-    """Returns start of year if interval is 'M', otherwise 30 days ago"""
-    date = datetime.now()
+class BrunataAuthError(Exception):
+    """Raised when authentication with Brunata Online fails."""
+
+
+def start_of_interval(
+    interval: Interval,
+    offset: timedelta | None = None,
+    days: int = 30,
+) -> str:
+    """Return UTC ISO-8601 start timestamp for the requested interval."""
+    date = datetime.now(timezone.utc)
     if offset is not None:
         date += offset
     if interval is Interval.MONTH:
         date = date.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    elif interval is Interval.YEAR:
+        date = date.replace(
+            year=date.year - 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0
+        )
     else:
-        # Fetch a rolling 30 day window to safely cross month boundaries
-        date = date - timedelta(days=30)
-        date = date.replace(hour=0, minute=0, second=0, microsecond=0)
-    return f"{date.isoformat()}.000Z"
+        date = (date - timedelta(days=days)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+    return date.strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
-def end_of_interval(interval: Interval, offset: timedelta | None) -> str:
-    """Returns end of year if interval is 'M', otherwise current day"""
-    date = datetime.now()
+def end_of_interval(
+    interval: Interval,
+    offset: timedelta | None = None,
+) -> str:
+    """Return UTC ISO-8601 end timestamp for the requested interval."""
+    date = datetime.now(timezone.utc)
     if offset is not None:
         date += offset
     if interval is Interval.MONTH:
-        date = date.replace(month=12, day=31, hour=23, minute=59, second=59, microsecond=0)
+        date = date.replace(
+            month=12, day=31, hour=23, minute=59, second=59, microsecond=0
+        )
     else:
         date = date.replace(hour=23, minute=59, second=59, microsecond=0)
-    return f"{date.isoformat()}.999Z"
+    return date.strftime("%Y-%m-%dT%H:%M:%S.999Z")
 
 
 class BrunataOnlineApiClient:
-    """Brunata Online API Client"""
+    """Low-level Brunata Online API Client.
 
-    def __init__(self, username: str, password: str, session: aiohttp.ClientSession) -> None:
+    Does NOT mutate headers on the supplied shared aiohttp.ClientSession.
+    """
+
+    def __init__(
+        self, username: str, password: str, session: aiohttp.ClientSession
+    ) -> None:
         self._username = username
         self._password = password
         self._session = session
-        self._power = {}
-        self._water = {}
-        self._heating = {}
-        self._other = {}
-        self._tokens = {}
-        self._session.headers.update(HEADERS)
+        self._power: dict = {}
+        self._water: dict = {}
+        self._heating: dict = {}
+        self._other: dict = {}
+        self._tokens: dict = {}
+        self._auth_header: str | None = None
+        self.last_auth_failed: bool = False
+
+    def _build_headers(self, extra: dict | None = None) -> dict:
+        """Build per-request headers without mutating shared session headers."""
+        headers = dict(HEADERS)
+        if self._auth_header:
+            headers["Authorization"] = self._auth_header
+        if extra:
+            headers.update(extra)
+        return headers
 
     def _is_token_valid(self, token: str) -> bool:
         if not self._tokens:
             return False
+        now = datetime.now(timezone.utc)
         match token:
             case "access_token" | "access":
                 ts = self._tokens.get("expires_on")
-                if not ts or datetime.fromtimestamp(ts) < datetime.now() + timedelta(minutes=5):
+                if (
+                    not ts
+                    or datetime.fromtimestamp(ts, tz=timezone.utc)
+                    < now + timedelta(minutes=5)
+                ):
                     return False
             case "refresh_token" | "refresh":
                 ts = self._tokens.get("refresh_token_expires_on")
-                if not ts or datetime.fromtimestamp(ts) < datetime.now() + timedelta(minutes=5):
+                if (
+                    not ts
+                    or datetime.fromtimestamp(ts, tz=timezone.utc)
+                    < now + timedelta(minutes=5)
+                ):
                     return False
         return True
 
     async def _renew_tokens(self) -> dict:
         if self._is_token_valid("access_token"):
             _LOGGER.debug(
-                "Token is not expired, expires in %d seconds",
-                self._tokens.get("expires_on") - int(datetime.now().timestamp()),
+                "Token is still valid for %d seconds",
+                self._tokens.get("expires_on") - int(datetime.now(timezone.utc).timestamp()),
             )
             return self._tokens
-        # Get OAuth 2.0 token object
         try:
-            tokens = await self.api_wrapper(
+            payload = await self.api_wrapper_json(
                 method="POST",
                 url=f"{OAUTH2_URL}/oauth/token",
                 data={
@@ -103,26 +141,27 @@ class BrunataOnlineApiClient:
                     "refresh_token": self._tokens.get("refresh_token"),
                     "client_id": CLIENT_ID,
                 },
+                include_auth=False,
             )
         except Exception as error:  # pylint: disable=broad-except
-            _LOGGER.error("An error occurred while trying to renew tokens: %s", error)
+            _LOGGER.error("Error renewing tokens: %s", error)
             return {}
-        if not tokens:
-            return {}
-        return await tokens.json()
+        return payload if isinstance(payload, dict) else {}
 
     async def _b2c_auth(self) -> dict:
-        # Initialize challenge values
+        """Authenticate via Keycloak authorization code + PKCE flow."""
         code_verifier = base64.urlsafe_b64encode(os.urandom(40)).decode("utf-8")
         code_verifier = re.sub("[^a-zA-Z0-9]+", "", code_verifier)
         code_challenge = hashlib.sha256(code_verifier.encode("utf-8")).digest()
         code_challenge = (
             base64.urlsafe_b64encode(code_challenge).decode("utf-8").replace("=", "")
         )
-        
+
+        # Isolated session/cookie jar ONLY for the short-lived login redirect chain
         jar = aiohttp.CookieJar(unsafe=True, quote_cookie=False)
-        async with aiohttp.ClientSession(cookie_jar=jar, headers=HEADERS) as auth_session:
-            # Initial authorization call (redirects to Keycloak login form)
+        async with aiohttp.ClientSession(
+            cookie_jar=jar, headers=HEADERS
+        ) as auth_session:
             async with auth_session.request(
                 method="GET",
                 url=f"{OAUTH2_URL}/authorize",
@@ -135,7 +174,7 @@ class BrunataOnlineApiClient:
                     "code_challenge_method": "S256",
                 },
             ) as req_code:
-                _LOGGER.debug("Initial authorization response status: %s", req_code.status)
+                _LOGGER.debug("Initial authorization status: %s", req_code.status)
                 req_code_text = await req_code.text()
                 match = re.search(
                     r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"',
@@ -143,14 +182,13 @@ class BrunataOnlineApiClient:
                 )
                 if not match:
                     _LOGGER.error(
-                        "Failed to find Keycloak login form. Content excerpt: %s",
+                        "Failed to find Keycloak login form. Excerpt: %s",
                         req_code_text[:500],
                     )
                     return {}
                 action_url = html.unescape(match.group(1))
 
-            # Post credentials to Keycloak login action
-            _LOGGER.debug("Attempting Keycloak login for user: %s", self._username)
+            _LOGGER.debug("Posting Keycloak credentials for user: %s", self._username)
             async with auth_session.request(
                 method="POST",
                 url=action_url,
@@ -162,23 +200,22 @@ class BrunataOnlineApiClient:
                 allow_redirects=False,
             ) as req_confirm:
                 redirect = req_confirm.headers.get("Location")
-                _LOGGER.debug("Confirmation response status: %d, redirect location: %s", req_confirm.status, redirect)
+                _LOGGER.debug(
+                    "Confirmation status: %d, redirect: %s",
+                    req_confirm.status,
+                    redirect,
+                )
                 if not redirect or not redirect.startswith(REDIRECT):
-                    _LOGGER.error("Invalid redirect location: %s", redirect)
+                    _LOGGER.error("Invalid redirect location after login")
                     return {}
                 try:
                     auth_code = urllib.parse.parse_qs(
                         urllib.parse.urlparse(redirect).query
                     )["code"][0]
                 except KeyError:
-                    _LOGGER.error(
-                        "An error has occurred while attempting to authenticate. \
-                            Please ensure your credentials are correct"
-                    )
+                    _LOGGER.error("Authentication failed: missing authorization code")
                     return {}
 
-            # Get OAuth 2.0 token object
-            _LOGGER.debug("Exchanging auth code for tokens")
             async with auth_session.request(
                 method="POST",
                 url=f"{OAUTH2_URL}/oauth/token",
@@ -191,99 +228,140 @@ class BrunataOnlineApiClient:
                 },
             ) as tokens:
                 _LOGGER.debug("Token exchange status: %s", tokens.status)
+                if tokens.status >= 400:
+                    return {}
                 return await tokens.json()
 
     async def _get_tokens(self) -> bool:
-        """
-        Get access/refresh tokens using credentials or refresh token
-        Returns True if tokens are valid
-        """
-        # Check values
+        """Ensure valid access/refresh tokens exist."""
+        self.last_auth_failed = False
+        if self._is_token_valid("access_token") and self._auth_header:
+            return True
+
         if self._is_token_valid("refresh_token"):
             _LOGGER.debug("Refreshing tokens using refresh_token")
             tokens = await self._renew_tokens()
+            if not tokens.get("access_token"):
+                _LOGGER.debug("Refresh failed, falling back to full login")
+                tokens = await self._b2c_auth()
         else:
-            _LOGGER.debug("Starting new B2C authentication flow")
+            _LOGGER.debug("Starting new Keycloak authentication flow")
             tokens = await self._b2c_auth()
-        # Ensure validity of tokens
-        if tokens.get("access_token"):
-            # Add access token to session headers
-            self._session.headers.update(
-                {
-                    "Authorization": f"{tokens.get('token_type')} {tokens.get('access_token')}",
-                }
-            )
-            now_ts = int(datetime.now().timestamp())
+
+        if tokens and tokens.get("access_token"):
+            token_type = tokens.get("token_type", "Bearer")
+            self._auth_header = f"{token_type} {tokens['access_token']}"
+            now_ts = int(datetime.now(timezone.utc).timestamp())
             if not tokens.get("expires_on") and tokens.get("expires_in"):
                 tokens["expires_on"] = now_ts + int(tokens["expires_in"])
-            # Calculate refresh expiry
-            refresh_ttl = tokens.get("refresh_expires_in") or tokens.get("refresh_token_expires_in")
-            if tokens.get("refresh_token") != self._tokens.get("refresh_token") and refresh_ttl:
+            refresh_ttl = tokens.get("refresh_expires_in") or tokens.get(
+                "refresh_token_expires_in"
+            )
+            if (
+                tokens.get("refresh_token") != self._tokens.get("refresh_token")
+                and refresh_ttl
+            ):
                 tokens["refresh_token_expires_on"] = now_ts + int(refresh_ttl)
             self._tokens.update(tokens)
-        else:
-            self._tokens = {}
-            _LOGGER.error("Failed to get tokens")
-        return bool(self._tokens)
+            return True
+
+        self._tokens = {}
+        self._auth_header = None
+        self.last_auth_failed = True
+        _LOGGER.error("Failed to acquire Brunata access tokens")
+        return False
+
+    async def fetch_meter_readings(self) -> list[dict]:
+        """Fetch all meters and their latest cumulative readings from /consumer/meters."""
+        if not await self._get_tokens():
+            raise BrunataAuthError("Invalid credentials or failed to obtain token")
+        data = await self.api_wrapper_json(
+            method="GET",
+            url=f"{API_URL}/consumer/meters",
+            headers={"Referer": CONSUMPTION_URL},
+        )
+        if not isinstance(data, list):
+            return []
+        return data
 
     async def fetch_meters(self) -> None:
-        """Get all meters associated with the account."""
+        """Fetch super allocation units associated with the account."""
         if not await self._get_tokens():
-            return
-        meters_req = await self.api_wrapper(
+            raise BrunataAuthError("Invalid credentials or failed to obtain token")
+        meters = await self.api_wrapper_json(
             method="GET",
             url=f"{API_URL}/consumer/superallocationunits",
-            headers={
-                "Referer": CONSUMPTION_URL,
-            },
+            headers={"Referer": CONSUMPTION_URL},
         )
-        if not meters_req:
+        if not isinstance(meters, list):
             return
-        meters = await meters_req.json()
-        water_units = []
-        heating_units = []
-        power_units = []
-        other_units = []
+        water_units: list[str] = []
+        heating_units: list[str] = []
+        power_units: list[str] = []
+        other_units: list[str] = []
         for meter in meters:
-            # convert meter superAllocationUnit to Consumption enum
             try:
-                type = Consumption(meter.get("superAllocationUnit"))
-            except ValueError as e:
-                _LOGGER.error("Unknown meter type: %s", e)
+                meter_type = Consumption(meter.get("superAllocationUnit"))
+            except ValueError as err:
+                _LOGGER.error("Unknown meter type: %s", err)
                 continue
 
-            match type:
-                case Consumption.HEATING:  # Heating
-                    heating_units += meter.get("allocationUnits")
-                case Consumption.WATER:  # Water
-                    water_units += meter.get("allocationUnits")
-                case Consumption.ELECTRICITY:  # Electricity
-                    power_units += meter.get("allocationUnits")
-                case Consumption.OTHER:  # Other
-                    other_units += meter.get("allocationUnits")
-        _LOGGER.info("Meter info: %s", str(meters))
+            match meter_type:
+                case Consumption.HEATING:
+                    heating_units += meter.get("allocationUnits", [])
+                case Consumption.WATER:
+                    water_units += meter.get("allocationUnits", [])
+                case Consumption.ELECTRICITY:
+                    power_units += meter.get("allocationUnits", [])
+                case Consumption.OTHER:
+                    other_units += meter.get("allocationUnits", [])
+
         init = {"Meters": {"Day": {}, "Month": {}}}
         if heating_units:
-            _LOGGER.debug("🔥 Heating meter(s) found")
             self._heating.update(copy.deepcopy(init))
-            self._heating.update({"Units": heating_units})
+            self._heating["Units"] = heating_units
         if water_units:
-            _LOGGER.debug("💧 Water meter(s) found")
             self._water.update(copy.deepcopy(init))
-            self._water.update({"Units": water_units})
+            self._water["Units"] = water_units
         if power_units:
-            _LOGGER.debug("⚡ Energy meter(s) found")
             self._power.update(copy.deepcopy(init))
-            self._power.update({"Units": power_units})
+            self._power["Units"] = power_units
         if other_units:
-            _LOGGER.debug("🔌 Other meter(s) found")
             self._other.update(copy.deepcopy(init))
-            self._other.update({"Units": other_units})
+            self._other["Units"] = other_units
 
-    async def fetch_consumption(self, _type: Consumption, interval: Interval) -> None:
-        """Get consumption data for a specific meter type."""
+    async def fetch_consumption_for_unit(
+        self,
+        allocation_unit: str,
+        interval: Interval = Interval.DAY,
+        days: int = 30,
+        referer_suffix: str = "",
+    ) -> dict | None:
+        """Fetch raw consumption payload for a single allocation unit."""
         if not await self._get_tokens():
-            return
+            raise BrunataAuthError("Invalid credentials or failed to obtain token")
+        referer = (
+            f"{CONSUMPTION_URL}/{referer_suffix}" if referer_suffix else CONSUMPTION_URL
+        )
+        payload = await self.api_wrapper_json(
+            method="GET",
+            url=f"{API_URL}/consumer/consumption",
+            params={
+                "startdate": start_of_interval(interval, days=days),
+                "enddate": end_of_interval(interval),
+                "interval": interval.value,
+                "allocationunit": allocation_unit,
+            },
+            headers={"Referer": referer},
+        )
+        return payload if isinstance(payload, dict) else None
+
+    async def fetch_consumption(
+        self, _type: Consumption, interval: Interval, days: int = 30
+    ) -> None:
+        """Get consumption data for a specific meter category."""
+        if not await self._get_tokens():
+            raise BrunataAuthError("Invalid credentials or failed to obtain token")
         match _type:
             case Consumption.ELECTRICITY:
                 usage = self._power
@@ -298,90 +376,85 @@ class BrunataOnlineApiClient:
             return
         consumption = []
         for unit in usage["Units"]:
-            req = await self.api_wrapper(
-                method="GET",
-                url=f"{API_URL}/consumer/consumption",
-                params={
-                    "startdate": start_of_interval(
-                        interval, offset=timedelta(seconds=0)
-                    ),
-                    "enddate": end_of_interval(
-                        interval, offset=timedelta(seconds=0)
-                    ),
-                    "interval": interval.value,
-                    "allocationunit": unit,
-                },
-                headers={
-                    "Referer": f"{CONSUMPTION_URL}/{_type.name.lower()}",
-                },
+            payload = await self.fetch_consumption_for_unit(
+                allocation_unit=unit,
+                interval=interval,
+                days=days,
+                referer_suffix=_type.name.lower(),
             )
-            if req:
-                consumption.append(await req.json())
-        # Add all metrics that are not None
+            if payload:
+                consumption.append(payload)
         mapped_data = {
             meter.get("meter").get("meterId")
             or index: {
                 "Name": meter.get("meter").get("placement") or index,
                 "Values": {
-                    entry.get("fromDate")[
-                        : 10 if interval is Interval.DAY else 7
-                    ]: entry.get("consumption")
-                    for entry in meter["consumptionValues"]
+                    entry.get("fromDate")[: 10 if interval is Interval.DAY else 7]: entry.get("consumption")
+                    for entry in meter.get("consumptionValues", [])
                     if entry.get("consumption") is not None
                 },
             }
             for lines in consumption
-            for index, meter in enumerate(lines["consumptionLines"])
+            for index, meter in enumerate(lines.get("consumptionLines", []))
         }
-        
-        _LOGGER.debug(
-            "Parsed %s %s meter values: %s",
-            interval.name.capitalize(),
-            _type.name.capitalize(),
-            mapped_data
-        )
-
         usage["Meters"][interval.name.capitalize()].update(mapped_data)
 
     def get_consumption(self) -> dict:
-        """Return consumption data."""
+        """Return legacy consumption data mapping."""
         return {
             "Heating": self._heating,
             "Water": self._water,
             "Electricity": self._power,
-            "Other": self._other
+            "Other": self._other,
         }
 
-    async def api_wrapper(self, **args) -> ClientResponse:
-        """Get information from the API."""
+    async def api_wrapper_json(
+        self, *, include_auth: bool = True, **args
+    ) -> dict | list | None:
+        """Perform an HTTP request and decode JSON inside the response context."""
+        extra_headers = args.pop("headers", None)
+        headers = (
+            self._build_headers(extra_headers)
+            if include_auth
+            else {**HEADERS, **(extra_headers or {})}
+        )
         async with asyncio.timeout(TIMEOUT):
             try:
-                async with self._session.request(**args) as response:
+                async with self._session.request(headers=headers, **args) as response:
                     body = await response.read()
                     if response.status >= 400:
-                        _LOGGER.error("API error %s from %s: %s", response.status, args["url"], body.decode("utf-8", errors="replace"))
+                        _LOGGER.error(
+                            "API error %s from %s: %s",
+                            response.status,
+                            args.get("url"),
+                            body.decode("utf-8", errors="replace")[:500],
+                        )
+                        if response.status == 401 and include_auth:
+                            self._tokens = {}
+                            self._auth_header = None
+                            raise BrunataAuthError("Unauthorized (401) from Brunata API")
                     else:
-                        _LOGGER.debug("API Response from %s: %s", args["url"], body.decode("utf-8", errors="replace")[:1000])
+                        _LOGGER.debug(
+                            "API response from %s: %s",
+                            args.get("url"),
+                            body.decode("utf-8", errors="replace")[:500],
+                        )
                     response.raise_for_status()
-                    return response
+                    return await response.json()
+            except BrunataAuthError:
+                raise
             except asyncio.TimeoutError as exception:
                 _LOGGER.error(
-                    "Timeout error fetching information from %s - %s",
-                    args["url"],
-                    exception,
+                    "Timeout error fetching %s - %s", args.get("url"), exception
                 )
-
-            except (KeyError, TypeError) as exception:
+            except (KeyError, TypeError, ValueError) as exception:
                 _LOGGER.error(
-                    "Error parsing information from %s - %s",
-                    args["url"],
-                    exception,
+                    "Error parsing response from %s - %s", args.get("url"), exception
                 )
             except (ClientError, gaierror) as exception:
                 _LOGGER.error(
-                    "Error fetching information from %s - %s",
-                    args["url"],
-                    exception,
+                    "Error fetching %s - %s", args.get("url"), exception
                 )
             except Exception as exception:  # pylint: disable=broad-except
-                _LOGGER.error("Something really wrong happened! - %s", exception)
+                _LOGGER.error("Unexpected error fetching %s - %s", args.get("url"), exception)
+        return None

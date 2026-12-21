@@ -10,8 +10,18 @@ import importlib
 class MockConst:
     CONF_USERNAME = "username"
     CONF_PASSWORD = "password"
+    BACKFILL_DAYS_REFRESH = 14
+    BACKFILL_DAYS_INITIAL = 90
+    POLL_INTERVAL_FAST = None
+    POLL_INTERVAL_NORMAL = None
+    PUBLISH_WINDOW_START_HOUR = 0
+    PUBLISH_WINDOW_START_MINUTE = 30
+    PUBLISH_WINDOW_END_HOUR = 5
+    UnitOfEnergy = SimpleNamespace(KILO_WATT_HOUR="kWh")
+    UnitOfVolume = SimpleNamespace(CUBIC_METERS="m³", LITERS="L")
     class Platform:
         SENSOR = "sensor"
+        BUTTON = "button"
     DOMAIN = "brunata_online"
     LOGGER = MagicMock()
 
@@ -47,6 +57,7 @@ def mock_modules_fixture():
     mock_config_entries_module.ConfigEntry = MagicMock
     mock_core_module = SimpleNamespace()
     mock_core_module.HomeAssistant = MagicMock
+    mock_core_module.ServiceCall = MagicMock
     mock_data_entry_flow_module = SimpleNamespace()
     mock_data_entry_flow_module.FlowResult = dict
     mock_ha_const_module = MockConst()
@@ -81,6 +92,7 @@ def mock_modules_fixture():
     
     mock_brunata_api_module = SimpleNamespace()
     mock_brunata_api_module.BrunataOnlineApiClient = MagicMock(return_value=mock_brunata_client_instance)
+    mock_brunata_api_module.BrunataAuthError = type("BrunataAuthError", (Exception,), {})
 
     # Patch sys.modules
     with patch.dict(sys.modules, {
