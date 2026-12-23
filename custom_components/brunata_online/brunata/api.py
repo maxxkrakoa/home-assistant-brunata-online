@@ -10,6 +10,7 @@ import logging
 import os
 import re
 from socket import gaierror
+import time
 import urllib.parse
 
 import aiohttp
@@ -91,6 +92,7 @@ class BrunataOnlineApiClient:
         self._other: dict = {}
         self._tokens: dict = {}
         self._auth_header: str | None = None
+        self._token_lock = asyncio.Lock()
         self.last_auth_failed: bool = False
 
     def _build_headers(self, extra: dict | None = None) -> dict:
@@ -150,6 +152,7 @@ class BrunataOnlineApiClient:
 
     async def _b2c_auth(self) -> dict:
         """Authenticate via Keycloak authorization code + PKCE flow."""
+        started = time.monotonic()
         code_verifier = base64.urlsafe_b64encode(os.urandom(40)).decode("utf-8")
         code_verifier = re.sub("[^a-zA-Z0-9]+", "", code_verifier)
         code_challenge = hashlib.sha256(code_verifier.encode("utf-8")).digest()
@@ -159,126 +162,142 @@ class BrunataOnlineApiClient:
 
         # Isolated session/cookie jar ONLY for the short-lived login redirect chain
         jar = aiohttp.CookieJar(unsafe=True, quote_cookie=False)
-        async with aiohttp.ClientSession(
-            cookie_jar=jar, headers=HEADERS
-        ) as auth_session:
-            async with auth_session.request(
-                method="GET",
-                url=f"{OAUTH2_URL}/authorize",
-                params={
-                    "client_id": CLIENT_ID,
-                    "redirect_uri": REDIRECT,
-                    "scope": "openid profile email",
-                    "response_type": "code",
-                    "code_challenge": code_challenge,
-                    "code_challenge_method": "S256",
-                },
-            ) as req_code:
-                _LOGGER.debug("Initial authorization status: %s", req_code.status)
-                req_code_text = await req_code.text()
-                match = re.search(
-                    r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"',
-                    req_code_text,
-                )
-                if not match:
-                    _LOGGER.error(
-                        "Failed to find Keycloak login form. Excerpt: %s",
-                        req_code_text[:500],
+        timeout = aiohttp.ClientTimeout(total=TIMEOUT)
+        async with asyncio.timeout(TIMEOUT):
+            async with aiohttp.ClientSession(
+                cookie_jar=jar, headers=HEADERS, timeout=timeout
+            ) as auth_session:
+                async with auth_session.request(
+                    method="GET",
+                    url=f"{OAUTH2_URL}/authorize",
+                    params={
+                        "client_id": CLIENT_ID,
+                        "redirect_uri": REDIRECT,
+                        "scope": "openid profile email",
+                        "response_type": "code",
+                        "code_challenge": code_challenge,
+                        "code_challenge_method": "S256",
+                    },
+                ) as req_code:
+                    _LOGGER.debug("Initial authorization status: %s", req_code.status)
+                    req_code_text = await req_code.text()
+                    match = re.search(
+                        r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"',
+                        req_code_text,
                     )
-                    return {}
-                action_url = html.unescape(match.group(1))
+                    if not match:
+                        _LOGGER.error(
+                            "Failed to find Keycloak login form. Excerpt: %s",
+                            req_code_text[:500],
+                        )
+                        return {}
+                    action_url = html.unescape(match.group(1))
 
-            _LOGGER.debug("Posting Keycloak credentials for user: %s", self._username)
-            async with auth_session.request(
-                method="POST",
-                url=action_url,
-                data={
-                    "username": self._username,
-                    "password": self._password,
-                    "credentialId": "",
-                },
-                allow_redirects=False,
-            ) as req_confirm:
-                redirect = req_confirm.headers.get("Location")
-                _LOGGER.debug(
-                    "Confirmation status: %d, redirect: %s",
-                    req_confirm.status,
-                    redirect,
-                )
-                if not redirect or not redirect.startswith(REDIRECT):
-                    _LOGGER.error("Invalid redirect location after login")
-                    return {}
-                try:
-                    auth_code = urllib.parse.parse_qs(
-                        urllib.parse.urlparse(redirect).query
-                    )["code"][0]
-                except KeyError:
-                    _LOGGER.error("Authentication failed: missing authorization code")
-                    return {}
+                _LOGGER.debug("Posting Keycloak credentials for user: %s", self._username)
+                async with auth_session.request(
+                    method="POST",
+                    url=action_url,
+                    data={
+                        "username": self._username,
+                        "password": self._password,
+                        "credentialId": "",
+                    },
+                    allow_redirects=False,
+                ) as req_confirm:
+                    redirect = req_confirm.headers.get("Location")
+                    _LOGGER.debug(
+                        "Confirmation status: %d, redirect: %s",
+                        req_confirm.status,
+                        redirect,
+                    )
+                    if not redirect or not redirect.startswith(REDIRECT):
+                        _LOGGER.error("Invalid redirect location after login")
+                        return {}
+                    try:
+                        auth_code = urllib.parse.parse_qs(
+                            urllib.parse.urlparse(redirect).query
+                        )["code"][0]
+                    except KeyError:
+                        _LOGGER.error("Authentication failed: missing authorization code")
+                        return {}
 
-            async with auth_session.request(
-                method="POST",
-                url=f"{OAUTH2_URL}/oauth/token",
-                data={
-                    "grant_type": "authorization_code",
-                    "client_id": CLIENT_ID,
-                    "redirect_uri": REDIRECT,
-                    "code": auth_code,
-                    "code_verifier": code_verifier,
-                },
-            ) as tokens:
-                _LOGGER.debug("Token exchange status: %s", tokens.status)
-                if tokens.status >= 400:
-                    return {}
-                return await tokens.json()
+                async with auth_session.request(
+                    method="POST",
+                    url=f"{OAUTH2_URL}/oauth/token",
+                    data={
+                        "grant_type": "authorization_code",
+                        "client_id": CLIENT_ID,
+                        "redirect_uri": REDIRECT,
+                        "code": auth_code,
+                        "code_verifier": code_verifier,
+                    },
+                ) as tokens:
+                    _LOGGER.debug(
+                        "Token exchange status: %s (elapsed: %.2fs)",
+                        tokens.status,
+                        time.monotonic() - started,
+                    )
+                    if tokens.status >= 400:
+                        return {}
+                    return await tokens.json()
 
     async def _get_tokens(self) -> bool:
-        """Ensure valid access/refresh tokens exist."""
-        self.last_auth_failed = False
+        """Ensure valid access/refresh tokens exist (serialized across concurrent callers)."""
         if self._is_token_valid("access_token") and self._auth_header:
             return True
 
-        if self._is_token_valid("refresh_token"):
-            _LOGGER.debug("Refreshing tokens using refresh_token")
-            tokens = await self._renew_tokens()
-            if not tokens.get("access_token"):
-                _LOGGER.debug("Refresh failed, falling back to full login")
+        async with self._token_lock:
+            self.last_auth_failed = False
+            if self._is_token_valid("access_token") and self._auth_header:
+                return True
+
+            if self._is_token_valid("refresh_token"):
+                _LOGGER.debug("Refreshing tokens using refresh_token")
+                tokens = await self._renew_tokens()
+                if not tokens.get("access_token"):
+                    _LOGGER.debug("Refresh failed, falling back to full login")
+                    tokens = await self._b2c_auth()
+            else:
+                _LOGGER.debug("Starting new Keycloak authentication flow")
                 tokens = await self._b2c_auth()
-        else:
-            _LOGGER.debug("Starting new Keycloak authentication flow")
-            tokens = await self._b2c_auth()
 
-        if tokens and tokens.get("access_token"):
-            token_type = tokens.get("token_type", "Bearer")
-            self._auth_header = f"{token_type} {tokens['access_token']}"
-            now_ts = int(datetime.now(timezone.utc).timestamp())
-            if not tokens.get("expires_on") and tokens.get("expires_in"):
-                tokens["expires_on"] = now_ts + int(tokens["expires_in"])
-            refresh_ttl = tokens.get("refresh_expires_in") or tokens.get(
-                "refresh_token_expires_in"
-            )
-            if (
-                tokens.get("refresh_token") != self._tokens.get("refresh_token")
-                and refresh_ttl
-            ):
-                tokens["refresh_token_expires_on"] = now_ts + int(refresh_ttl)
-            self._tokens.update(tokens)
-            return True
+            if tokens and tokens.get("access_token"):
+                token_type = tokens.get("token_type", "Bearer")
+                self._auth_header = f"{token_type} {tokens['access_token']}"
+                now_ts = int(datetime.now(timezone.utc).timestamp())
+                if not tokens.get("expires_on") and tokens.get("expires_in"):
+                    tokens["expires_on"] = now_ts + int(tokens["expires_in"])
+                refresh_ttl = tokens.get("refresh_expires_in") or tokens.get(
+                    "refresh_token_expires_in"
+                )
+                if (
+                    tokens.get("refresh_token") != self._tokens.get("refresh_token")
+                    and refresh_ttl
+                ):
+                    tokens["refresh_token_expires_on"] = now_ts + int(refresh_ttl)
+                self._tokens.update(tokens)
+                return True
 
-        self._tokens = {}
-        self._auth_header = None
-        self.last_auth_failed = True
-        _LOGGER.error("Failed to acquire Brunata access tokens")
-        return False
+            self._tokens = {}
+            self._auth_header = None
+            self.last_auth_failed = True
+            _LOGGER.error("Failed to acquire Brunata access tokens")
+            return False
 
     async def fetch_meter_readings(self) -> list[dict]:
         """Fetch all meters and their latest cumulative readings from /consumer/meters."""
+        started = time.monotonic()
         if not await self._get_tokens():
             raise BrunataAuthError("Invalid credentials or failed to obtain token")
         data = await self.api_wrapper_json(
             method="GET",
             url=f"{API_URL}/consumer/meters",
             headers={"Referer": CONSUMPTION_URL},
+        )
+        _LOGGER.debug(
+            "Fetched /consumer/meters in %.2fs (%d item(s))",
+            time.monotonic() - started,
+            len(data) if isinstance(data, list) else 0,
         )
         if not isinstance(data, list):
             return []
@@ -432,8 +451,9 @@ class BrunataOnlineApiClient:
                             body.decode("utf-8", errors="replace")[:500],
                         )
                         if response.status == 401 and include_auth:
-                            self._tokens = {}
-                            self._auth_header = None
+                            if headers.get("Authorization") == self._auth_header:
+                                self._tokens = {}
+                                self._auth_header = None
                             raise BrunataAuthError("Unauthorized (401) from Brunata API")
                     else:
                         _LOGGER.debug(
