@@ -159,3 +159,96 @@ async def test_async_authenticate(api_module):
     assert await api.async_authenticate() is True
     mock_brunata_client_instance._get_tokens.return_value = False
     assert await api.async_authenticate() is False
+
+
+@pytest.mark.anyio
+async def test_async_get_meters_skips_consumption_calls(api_module):
+    mock_brunata_client_instance.fetch_meter_readings.reset_mock()
+    mock_brunata_client_instance.fetch_consumption_for_unit.reset_mock()
+    mock_brunata_client_instance.fetch_meter_readings.return_value = [
+        {
+            "meter": {
+                "meterId": 12709720,
+                "meterNo": "04B6488910611449",
+                "placement": "Teknikrum",
+                "allocationUnit": "M",
+                "superAllocationUnit": 6,
+                "unit": "7",
+                "decimals": 3,
+                "transmitting": True,
+            },
+            "reading": {"readingId": None, "readingDate": "2026-12-21T02:42:55+01:00", "value": 7512},
+        },
+    ]
+
+    api = api_module.BrunataOnlineApiClient("user", "pass", mock_session_instance)
+    meters = await api.async_get_meters()
+
+    assert set(meters.keys()) == {"12709720"}
+    assert meters["12709720"]["daily_values"] == []
+    assert meters["12709720"]["last_daily_consumption"] is None
+    mock_brunata_client_instance.fetch_consumption_for_unit.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_async_fetch_daily_consumption_bounded_concurrency(api_module):
+    import asyncio
+
+    active = 0
+    max_active = 0
+    calls = 0
+
+    async def slow_consumption(
+        allocation_unit, interval, days, referer_suffix, start_date=None, end_date=None
+    ):
+        nonlocal active, max_active, calls
+        calls += 1
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(0.01)
+            return {
+                "consumptionLines": [
+                    {
+                        "meter": {"meterId": 12709720 if allocation_unit == "M" else 12709726},
+                        "consumptionValues": [
+                            {
+                                "fromDate": f"{start_date[:10]}T00:00:00+00:00",
+                                "toDate": f"{start_date[:10]}T23:59:59+00:00",
+                                "consumption": 1.5,
+                            }
+                        ],
+                    }
+                ]
+            }
+        finally:
+            active -= 1
+
+    mock_brunata_client_instance.fetch_consumption_for_unit.reset_mock()
+    mock_brunata_client_instance.fetch_consumption_for_unit.side_effect = slow_consumption
+
+    meters = {
+        "12709720": {
+            "meter_id": "12709720",
+            "kind": "electricity",
+            "allocation_unit": "M",
+        },
+        "12709726": {
+            "meter_id": "12709726",
+            "kind": "water",
+            "allocation_unit": "K",
+        },
+    }
+
+    api = api_module.BrunataOnlineApiClient("user", "pass", mock_session_instance)
+    result = await api.async_fetch_daily_consumption(
+        meters,
+        consumption_days={("M", "electricity"): 90, ("K", "water"): 14},
+        max_concurrency=2,
+    )
+
+    # 90 days -> 4 windows for M; 14 days -> 1 window for K
+    assert calls == 5
+    assert max_active == 2
+    assert len(result["12709720"]) == 4
+    assert len(result["12709726"]) == 1

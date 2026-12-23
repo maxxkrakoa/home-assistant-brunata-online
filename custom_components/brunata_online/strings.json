@@ -1,0 +1,8 @@
+{
+  "services": {
+    "update_data": {
+      "name": "Update data",
+      "description": "Refresh meter readings and daily consumption statistics for all configured Brunata Online accounts."
+    }
+  }
+}
